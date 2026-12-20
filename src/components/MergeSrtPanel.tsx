@@ -114,56 +114,63 @@ export function MergeSrtPanel({
     const errors: string[] = [];
     const added: MergeFileItem[] = [];
 
-    for (const file of fileArray) {
-      const validationErr = validateSrtFile(file);
-      if (validationErr) {
-        errors.push(`${file.name}: ${validationErr}`);
-        continue;
-      }
-
-      try {
-        const text = await readFileAsUtf8(file);
-        const parsed = parseSrt(text);
-        if (!parsed.success) {
-          errors.push(`${file.name}: ${parsed.error ?? 'Format .srt tidak valid.'}`);
+    try {
+      for (const file of fileArray) {
+        const validationErr = validateSrtFile(file);
+        if (validationErr) {
+          errors.push(`${file.name}: ${validationErr}`);
           continue;
         }
-        const bounds = getBlockBounds(parsed.blocks);
-        added.push({
-          id: `merge-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          filename: file.name,
-          blocks: parsed.blocks,
-          hadBom: parsed.hadBom,
-          lineEnding: parsed.lineEnding,
-          firstStartMs: bounds.firstStartMs,
-          lastEndMs: bounds.lastEndMs,
-          manualOffsetMs: 0,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Gagal membaca file.';
-        errors.push(`${file.name}: ${msg}`);
+
+        try {
+          const text = await readFileAsUtf8(file);
+          const parsed = parseSrt(text);
+          if (!parsed.success) {
+            errors.push(`${file.name}: ${parsed.error ?? 'Format .srt tidak valid.'}`);
+            continue;
+          }
+          const bounds = getBlockBounds(parsed.blocks);
+          added.push({
+            id: `merge-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            filename: file.name,
+            blocks: parsed.blocks,
+            hadBom: parsed.hadBom,
+            lineEnding: parsed.lineEnding,
+            firstStartMs: bounds.firstStartMs,
+            lastEndMs: bounds.lastEndMs,
+            manualOffsetMs: 0,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Gagal membaca file.';
+          errors.push(`${file.name}: ${msg}`);
+        }
       }
-    }
 
-    if (added.length > 0) {
-      setFiles((prev) => [...prev, ...added]);
-      onNotify(
-        'success',
-        `${added.length} file .srt ditambahkan`,
-        errors.length > 0
-          ? `${errors.length} file dilewati karena tidak valid.`
-          : 'Siap digabungkan sesuai urutan yang Anda tentukan.'
-      );
-    }
-
-    if (errors.length > 0) {
-      setReadErrors(errors);
-      if (added.length === 0) {
-        onNotify('error', 'Gagal memuat file .srt', errors[0]);
+      if (added.length > 0) {
+        setFiles((prev) => [...prev, ...added]);
+        onNotify(
+          'success',
+          `${added.length} file .srt ditambahkan`,
+          errors.length > 0
+            ? `${errors.length} file dilewati karena tidak valid.`
+            : 'Siap digabungkan sesuai urutan yang Anda tentukan.'
+        );
       }
-    }
 
-    setIsReading(false);
+      if (errors.length > 0) {
+        setReadErrors(errors);
+        if (added.length === 0) {
+          onNotify('error', 'Gagal memuat file .srt', errors[0]);
+        }
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Terjadi kesalahan saat memproses file .srt.';
+      setReadErrors([msg]);
+      onNotify('error', 'Gagal memuat file .srt', msg);
+    } finally {
+      setIsReading(false);
+    }
   };
 
   const handleAddActiveEditorFile = () => {

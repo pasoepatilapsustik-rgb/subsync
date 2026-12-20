@@ -324,6 +324,47 @@ export function serializeSrt(
 }
 
 /**
+ * Serializes active subtitle blocks into WebVTT format for native HTML5 <track> playback.
+ */
+export function serializeVtt(
+  blocks: SubtitleBlock[],
+  appliedShiftMs: number
+): string {
+  const activeBlocks = blocks
+    .filter((block) => !block.isDeleted)
+    .map((block) => {
+      const { startMs, endMs } = getEffectiveTimes(block, appliedShiftMs);
+      const safeStartMs = Math.max(0, Math.round(startMs));
+      const safeEndMs = Math.max(safeStartMs + 250, Math.round(endMs));
+      return {
+        startMs: safeStartMs,
+        endMs: safeEndMs,
+        text: block.text,
+      };
+    })
+    .sort((a, b) => a.startMs - b.startMs);
+
+  const cues = activeBlocks
+    .map((cue) => {
+      const vttStart = formatMsToTimestamp(cue.startMs).replace(',', '.');
+      const vttEnd = formatMsToTimestamp(cue.endMs).replace(',', '.');
+      const cleanText = cue.text
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n')
+        .replace(/-->/g, '→')
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+        .join('\n');
+      if (!cleanText) return null;
+      return `${vttStart} --> ${vttEnd}\n${cleanText}`;
+    })
+    .filter((item): item is string => item !== null);
+
+  return `WEBVTT\n\n${cues.join('\n\n')}\n`;
+}
+
+/**
  * Builds the output filename according to SUBSYNC suffix rules:
  * - cleaned only -> _cleaned.srt
  * - synced only -> _synced.srt
@@ -372,7 +413,9 @@ export function downloadSrtFile(content: string, filename: string): void {
   link.click();
 
   setTimeout(() => {
-    document.body.removeChild(link);
+    if (link.parentNode) {
+      link.parentNode.removeChild(link);
+    }
     URL.revokeObjectURL(objectUrl);
   }, 250);
 }

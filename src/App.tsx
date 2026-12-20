@@ -292,7 +292,7 @@ export default function App() {
       setCleanerRemovedCount(0);
       setAppliedShiftMs(0);
       setShiftConfig(DEFAULT_SHIFT_CONFIG);
-      setActiveSection('preview');
+      setActiveSection('generate');
 
       addToast(
         'success',
@@ -552,6 +552,10 @@ export default function App() {
   const handleCopySrt = useCallback(async (): Promise<boolean> => {
     if (!filename || activeCount === 0) return false;
     try {
+      if (!navigator.clipboard?.writeText) {
+        addToast('error', 'Browser ini tidak mendukung salin otomatis ke clipboard');
+        return false;
+      }
       const srtOutput = serializeSrt(blocks, appliedShiftMs, lineEnding);
       await navigator.clipboard.writeText(srtOutput);
       addToast('success', 'Isi file .srt disalin ke clipboard');
@@ -723,6 +727,7 @@ export default function App() {
               appliedShiftMs={appliedShiftMs}
               hasActiveSubtitles={Boolean(filename) && activeCount > 0}
               onSubtitlesGenerated={handleSubtitlesGenerated}
+              onJumpToEditor={() => handleNavigate('cleaner')}
               onError={handleVideoError}
             />
           </div>

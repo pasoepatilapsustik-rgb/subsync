@@ -1,16 +1,25 @@
-export interface AudioChunkPayload {
+export interface AudioChunkDescriptor {
   index: number;
   totalChunks: number;
   offsetMs: number;
   durationMs: number;
   mimeType: string;
-  base64Data: string;
 }
 
-export interface ExtractedAudioResult {
+export interface LazyExtractedAudioResult {
   totalDurationMs: number;
-  chunks: AudioChunkPayload[];
-  method: 'wav_chunked' | 'direct_fallback';
+  chunks: AudioChunkDescriptor[];
+  method: 'wav_chunked_lazy' | 'direct_fallback';
+  /** Encodes only the requested chunk into base64 on demand to avoid keeping all chunks in RAM. */
+  encodeChunk: (index: number) => Promise<string>;
+  /** Releases retained PCM samples so GC can reclaim memory immediately. */
+  dispose: () => void;
+}
+
+export interface ServerPreparedMediaResult {
+  jobId: string;
+  totalDurationMs: number;
+  chunks: AudioChunkDescriptor[];
 }
 
 export const SUPPORTED_MEDIA_EXTENSIONS = [
@@ -18,6 +27,8 @@ export const SUPPORTED_MEDIA_EXTENSIONS = [
   '.webm',
   '.mov',
   '.m4v',
+  '.mkv',
+  '.avi',
   '.ogg',
   '.mp3',
   '.wav',
@@ -27,14 +38,40 @@ export const SUPPORTED_MEDIA_EXTENSIONS = [
 ];
 
 const TARGET_SAMPLE_RATE = 16_000;
-const CHUNK_DURATION_SECONDS = 90; // ~2.88 MB WAV (~3.84 MB base64) per chunk
+export const CHUNK_DURATION_SECONDS = 240; // 4 minutes per chunk (10 chunks for 40 min)
+export const MAX_LOCAL_EXTRACT_BYTES = 120 * 1024 * 1024; // 120 MB safe browser decode ceiling
+export const LONG_MEDIA_DURATION_MS = 15 * 60 * 1000; // 15 minutes → prefer streaming server extraction
+export const MAX_SERVER_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB max streaming upload
 const MAX_DIRECT_FALLBACK_BYTES = 14 * 1024 * 1024; // 14 MB
-const MAX_FILE_SIZE_BYTES = 300 * 1024 * 1024; // 300 MB client-side guard for decoding
+const DEFAULT_UPLOAD_SLICE_BYTES = 8 * 1024 * 1024; // 8 MB per HTTP slice
+
+/**
+ * Checks whether a file needs server-side streaming extraction to prevent browser OOM or codec failure.
+ */
+export function shouldUseServerStreamingExtraction(
+  file: File,
+  durationMs: number,
+  hasFfmpeg: boolean
+): boolean {
+  if (!hasFfmpeg) return false;
+  const lowerName = file.name.toLowerCase();
+  const isUnsupportedBrowserContainer =
+    lowerName.endsWith('.mkv') || lowerName.endsWith('.avi');
+
+  return (
+    isUnsupportedBrowserContainer ||
+    file.size > MAX_LOCAL_EXTRACT_BYTES ||
+    durationMs > LONG_MEDIA_DURATION_MS
+  );
+}
 
 /**
  * Validates an uploaded video or audio file before extraction.
  */
-export function validateMediaFile(file: File): string | null {
+export function validateMediaFile(
+  file: File,
+  supportsServerExtract = false
+): string | null {
   if (!file) return 'Tidak ada file media yang dipilih.';
 
   const lowerName = file.name.toLowerCase();
@@ -45,15 +82,21 @@ export function validateMediaFile(file: File): string | null {
     file.type.startsWith('video/') || file.type.startsWith('audio/');
 
   if (!hasAllowedExt && !hasAllowedMime) {
-    return 'Format file tidak didukung. Gunakan video (.mp4, .webm, .mov, .m4v) atau audio (.mp3, .wav, .m4a, .ogg, .flac).';
+    return 'Format file tidak didukung. Gunakan video (.mp4, .webm, .mov, .mkv, .avi, .m4v) atau audio (.mp3, .wav, .m4a, .ogg, .flac).';
   }
 
   if (file.size === 0) {
     return 'File media kosong (0 byte).';
   }
 
-  if (file.size > MAX_FILE_SIZE_BYTES) {
-    return 'Ukuran file terlalu besar untuk diproses di browser (maksimal 300 MB).';
+  const maxBytes = supportsServerExtract
+    ? MAX_SERVER_UPLOAD_BYTES
+    : MAX_LOCAL_EXTRACT_BYTES;
+
+  if (file.size > maxBytes) {
+    return supportsServerExtract
+      ? 'Ukuran file terlalu besar (maksimal 2 GB).'
+      : 'Ukuran file terlalu besar untuk diproses lokal di browser (maksimal 120 MB).';
   }
 
   return null;
@@ -66,7 +109,11 @@ export function resolveMediaMimeType(file: File): string {
   const lowerType = (file.type || '').toLowerCase();
   const lowerName = file.name.toLowerCase();
 
-  if (lowerType === 'video/mp4' || lowerName.endsWith('.mp4') || lowerName.endsWith('.m4v')) {
+  if (
+    lowerType === 'video/mp4' ||
+    lowerName.endsWith('.mp4') ||
+    lowerName.endsWith('.m4v')
+  ) {
     return 'video/mp4';
   }
   if (lowerType === 'video/webm' || lowerName.endsWith('.webm')) {
@@ -78,13 +125,25 @@ export function resolveMediaMimeType(file: File): string {
   if (lowerType === 'video/ogg') {
     return 'video/ogg';
   }
-  if (lowerType === 'audio/wav' || lowerType === 'audio/x-wav' || lowerName.endsWith('.wav')) {
+  if (
+    lowerType === 'audio/wav' ||
+    lowerType === 'audio/x-wav' ||
+    lowerName.endsWith('.wav')
+  ) {
     return 'audio/wav';
   }
-  if (lowerType === 'audio/mpeg' || lowerType === 'audio/mp3' || lowerName.endsWith('.mp3')) {
+  if (
+    lowerType === 'audio/mpeg' ||
+    lowerType === 'audio/mp3' ||
+    lowerName.endsWith('.mp3')
+  ) {
     return 'audio/mpeg';
   }
-  if (lowerType === 'audio/mp4' || lowerType === 'audio/x-m4a' || lowerName.endsWith('.m4a')) {
+  if (
+    lowerType === 'audio/mp4' ||
+    lowerType === 'audio/x-m4a' ||
+    lowerName.endsWith('.m4a')
+  ) {
     return 'audio/mp4';
   }
   if (lowerType === 'audio/aac' || lowerName.endsWith('.aac')) {
@@ -120,13 +179,13 @@ function encodeWavMono16Bit(samples: Float32Array, sampleRate: number): Uint8Arr
   view.setUint32(4, 36 + samples.length * 2, true);
   writeAscii(view, 8, 'WAVE');
   writeAscii(view, 12, 'fmt ');
-  view.setUint32(16, 16, true); // PCM chunk size
-  view.setUint16(20, 1, true); // PCM format
-  view.setUint16(22, 1, true); // Mono channel
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
   view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true); // Byte rate
-  view.setUint16(32, 2, true); // Block align
-  view.setUint16(34, 16, true); // Bits per sample
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
   writeAscii(view, 36, 'data');
   view.setUint32(40, samples.length * 2, true);
 
@@ -158,8 +217,7 @@ function uint8ToBase64(bytes: Uint8Array): string {
 }
 
 /**
- * Reads an entire File as base64 string (used only as fallback for small files
- * whose container cannot be decoded by Web Audio API).
+ * Reads an entire File as base64 string (used only as fallback for small files).
  */
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -184,7 +242,6 @@ function readFileAsBase64(file: File): Promise<string> {
 async function resampleToMono16k(decoded: AudioBuffer): Promise<Float32Array> {
   const targetLength = Math.max(1, Math.ceil(decoded.duration * TARGET_SAMPLE_RATE));
 
-  // Use OfflineAudioContext for clean high-quality downsampling when available
   if (typeof OfflineAudioContext !== 'undefined') {
     const offline = new OfflineAudioContext(1, targetLength, TARGET_SAMPLE_RATE);
     const source = offline.createBufferSource();
@@ -192,10 +249,10 @@ async function resampleToMono16k(decoded: AudioBuffer): Promise<Float32Array> {
     source.connect(offline.destination);
     source.start(0);
     const rendered = await offline.startRendering();
-    return rendered.getChannelData(0);
+    // Copy out the Float32Array so the AudioBuffer wrapper can be released
+    return new Float32Array(rendered.getChannelData(0));
   }
 
-  // Manual linear downsampling fallback
   const channels = decoded.numberOfChannels;
   const inputLength = decoded.length;
   const ratio = decoded.sampleRate / TARGET_SAMPLE_RATE;
@@ -215,8 +272,7 @@ async function resampleToMono16k(decoded: AudioBuffer): Promise<Float32Array> {
     let sum = 0;
     for (let c = 0; c < channels; c++) {
       const data = channelData[c];
-      const val = data[idx] * (1 - frac) + data[nextIdx] * frac;
-      sum += val;
+      sum += data[idx] * (1 - frac) + data[nextIdx] * frac;
     }
     output[i] = sum / channels;
   }
@@ -231,7 +287,7 @@ export function readMediaDurationMs(file: File): Promise<number> {
   return new Promise((resolve) => {
     const isVideo =
       file.type.startsWith('video/') ||
-      /\.(mp4|webm|mov|m4v|ogg)$/i.test(file.name);
+      /\.(mp4|webm|mov|m4v|mkv|avi|ogg)$/i.test(file.name);
     const element = document.createElement(isVideo ? 'video' : 'audio');
     const url = URL.createObjectURL(file);
 
@@ -267,12 +323,14 @@ export function readMediaDurationMs(file: File): Promise<number> {
 }
 
 /**
- * Extracts audio from a video/audio file directly in the browser, downsamples to
- * 16 kHz mono WAV, and splits into manageable chunks for accurate transcription.
+ * Extracts audio locally in the browser with minimal memory footprint:
+ * - No redundant ArrayBuffer.slice(0) copy
+ * - 180s chunks (reduces API calls and RAM churn)
+ * - Lazy per-chunk WAV/base64 encoding so only one chunk exists as base64 at a time
  */
-export async function extractAudioChunksFromMedia(
+export async function extractAudioChunksLocally(
   file: File
-): Promise<ExtractedAudioResult> {
+): Promise<LazyExtractedAudioResult> {
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext: typeof AudioContext })
@@ -285,42 +343,55 @@ export async function extractAudioChunksFromMedia(
     try {
       const arrayBuffer = await file.arrayBuffer();
       audioCtx = new AudioCtx();
-      // Pass a detached-safe copy to decodeAudioData
-      const decoded = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
+      // Pass buffer directly without doubling RAM via slice(0)
+      const decoded = await audioCtx.decodeAudioData(arrayBuffer);
 
       if (!decoded || decoded.duration <= 0) {
         throw new Error('Track audio kosong atau tidak ditemukan.');
       }
 
-      const monoSamples = await resampleToMono16k(decoded);
       const totalDurationMs = Math.round(decoded.duration * 1000);
-      const samplesPerChunk = CHUNK_DURATION_SECONDS * TARGET_SAMPLE_RATE;
-      const totalChunks = Math.max(1, Math.ceil(monoSamples.length / samplesPerChunk));
+      let monoSamples: Float32Array | null = await resampleToMono16k(decoded);
 
-      const chunks: AudioChunkPayload[] = [];
+      const samplesPerChunk = CHUNK_DURATION_SECONDS * TARGET_SAMPLE_RATE;
+      const totalChunks = Math.max(
+        1,
+        Math.ceil(monoSamples.length / samplesPerChunk)
+      );
+
+      const chunks: AudioChunkDescriptor[] = [];
       for (let i = 0; i < totalChunks; i++) {
         const startSample = i * samplesPerChunk;
         const endSample = Math.min(monoSamples.length, startSample + samplesPerChunk);
-        const slice = monoSamples.subarray(startSample, endSample);
-
-        const wavBytes = encodeWavMono16Bit(slice, TARGET_SAMPLE_RATE);
-        const offsetMs = Math.round((startSample / TARGET_SAMPLE_RATE) * 1000);
-        const durationMs = Math.round((slice.length / TARGET_SAMPLE_RATE) * 1000);
-
         chunks.push({
           index: i,
           totalChunks,
-          offsetMs,
-          durationMs,
+          offsetMs: Math.round((startSample / TARGET_SAMPLE_RATE) * 1000),
+          durationMs: Math.round(((endSample - startSample) / TARGET_SAMPLE_RATE) * 1000),
           mimeType: 'audio/wav',
-          base64Data: uint8ToBase64(wavBytes),
         });
       }
 
       return {
         totalDurationMs,
         chunks,
-        method: 'wav_chunked',
+        method: 'wav_chunked_lazy',
+        encodeChunk: async (index: number) => {
+          if (!monoSamples) {
+            throw new Error('Buffer audio sudah dilepas dari memori.');
+          }
+          const startSample = index * samplesPerChunk;
+          const endSample = Math.min(
+            monoSamples.length,
+            startSample + samplesPerChunk
+          );
+          const slice = monoSamples.subarray(startSample, endSample);
+          const wavBytes = encodeWavMono16Bit(slice, TARGET_SAMPLE_RATE);
+          return uint8ToBase64(wavBytes);
+        },
+        dispose: () => {
+          monoSamples = null;
+        },
       };
     } catch (err) {
       decodeFailureReason =
@@ -335,16 +406,14 @@ export async function extractAudioChunksFromMedia(
 
   if (file.size > MAX_DIRECT_FALLBACK_BYTES) {
     throw new Error(
-      `Browser tidak dapat mengekstrak audio dari file ini (${
+      `Browser kehabisan memori atau tidak mendukung codec file ini (${
         decodeFailureReason || 'format tidak didukung'
-      }). Coba konversi ke .mp4 (AAC) atau unggah file audio (.mp3/.wav/.m4a) maksimal 14 MB.`
+      }).`
     );
   }
 
-  const [base64Data, durationMs] = await Promise.all([
-    readFileAsBase64(file),
-    readMediaDurationMs(file),
-  ]);
+  const durationMs = await readMediaDurationMs(file);
+  const mimeType = resolveMediaMimeType(file);
 
   return {
     totalDurationMs: durationMs,
@@ -354,12 +423,175 @@ export async function extractAudioChunksFromMedia(
         totalChunks: 1,
         offsetMs: 0,
         durationMs,
-        mimeType: resolveMediaMimeType(file),
-        base64Data,
+        mimeType,
       },
     ],
     method: 'direct_fallback',
+    encodeChunk: async () => readFileAsBase64(file),
+    dispose: () => {},
   };
+}
+
+/**
+ * Streams a large/long video file in sequential 8 MB binary slices to the server,
+ * where ffmpeg extracts lightweight 16 kHz mono 32 kbps MP3 chunks (180s each).
+ */
+export async function uploadAndPrepareMediaOnServer(
+  file: File,
+  signal: AbortSignal,
+  onUploadProgress: (uploadedBytes: number, totalBytes: number) => void,
+  onPreparing: () => void
+): Promise<ServerPreparedMediaResult> {
+  const initRes = await fetch('/api/media/init', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fileName: file.name,
+      totalSize: file.size,
+    }),
+    signal,
+  });
+
+  const initPayload = (await initRes.json().catch(() => ({}))) as {
+    jobId?: string;
+    uploadSliceBytes?: number;
+    error?: string;
+  };
+
+  if (!initRes.ok || !initPayload.jobId) {
+    throw new Error(
+      initPayload.error || 'Gagal memulai sesi pemrosesan video panjang.'
+    );
+  }
+
+  const jobId = initPayload.jobId;
+  const sliceSize = initPayload.uploadSliceBytes || DEFAULT_UPLOAD_SLICE_BYTES;
+
+  try {
+    let offset = 0;
+    let sliceIndex = 0;
+
+    while (offset < file.size) {
+      if (signal.aborted) {
+        throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+      }
+
+      const end = Math.min(file.size, offset + sliceSize);
+      const sliceBlob = file.slice(offset, end);
+
+      let uploaded = false;
+      let lastErr: Error | null = null;
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (signal.aborted) {
+          throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+        }
+        try {
+          const chunkRes = await fetch('/api/media/chunk', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'x-job-id': jobId,
+              'x-chunk-index': String(sliceIndex),
+            },
+            body: sliceBlob,
+            signal,
+          });
+
+          if (!chunkRes.ok) {
+            const errBody = (await chunkRes.json().catch(() => ({}))) as {
+              error?: string;
+            };
+            const err = new Error(
+              errBody.error || 'Gagal mengirim potongan video ke server.'
+            );
+            if (chunkRes.status >= 400 && chunkRes.status < 500) {
+              throw err;
+            }
+            lastErr = err;
+            await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+            continue;
+          }
+
+          uploaded = true;
+          break;
+        } catch (err) {
+          if (
+            signal.aborted ||
+            (err instanceof Error && err.name === 'AbortError')
+          ) {
+            throw err;
+          }
+          lastErr =
+            err instanceof Error
+              ? err
+              : new Error('Koneksi terputus saat mengunggah potongan video.');
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+          }
+        }
+      }
+
+      if (!uploaded) {
+        throw lastErr || new Error('Gagal mengunggah potongan video ke server.');
+      }
+
+      offset = end;
+      sliceIndex += 1;
+      onUploadProgress(offset, file.size);
+    }
+
+    onPreparing();
+
+    const prepareRes = await fetch('/api/media/prepare', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jobId }),
+      signal,
+    });
+
+    const preparePayload = (await prepareRes.json().catch(() => ({}))) as {
+      totalDurationMs?: number;
+      chunks?: Array<{ index: number; offsetMs: number; durationMs: number }>;
+      error?: string;
+    };
+
+    if (!prepareRes.ok || !Array.isArray(preparePayload.chunks)) {
+      throw new Error(
+        preparePayload.error || 'Gagal mengekstrak trek audio dari video.'
+      );
+    }
+
+    const totalChunks = preparePayload.chunks.length;
+    return {
+      jobId,
+      totalDurationMs: preparePayload.totalDurationMs ?? 0,
+      chunks: preparePayload.chunks.map((c) => ({
+        index: c.index,
+        totalChunks,
+        offsetMs: c.offsetMs,
+        durationMs: c.durationMs,
+        mimeType: 'audio/mpeg',
+      })),
+    };
+  } catch (err) {
+    // Clean up failed/aborted upload session immediately
+    fetch(`/api/media/${encodeURIComponent(jobId)}`, {
+      method: 'DELETE',
+    }).catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * Fires a best-effort cleanup request for a finished or canceled server media job.
+ */
+export function deleteServerMediaJob(jobId: string | null): void {
+  if (!jobId) return;
+  fetch(`/api/media/${encodeURIComponent(jobId)}`, {
+    method: 'DELETE',
+    keepalive: true,
+  }).catch(() => {});
 }
 
 /**
