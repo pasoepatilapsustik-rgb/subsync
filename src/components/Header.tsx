@@ -12,8 +12,9 @@ interface HeaderProps {
 
 const NAV_ITEMS: Array<{ id: AppSection; label: string }> = [
   { id: 'import', label: 'Impor' },
+  { id: 'merge', label: 'Gabung' },
+  { id: 'generate', label: 'Dari Video' },
   { id: 'cleaner', label: 'Pembersih' },
-  { id: 'shifter', label: 'Geser Waktu' },
   { id: 'preview', label: 'Preview' },
 ];
 
@@ -43,7 +44,11 @@ export function Header({
           className="hidden md:flex items-center gap-6"
         >
           {NAV_ITEMS.map((item) => {
-            const isDisabled = !hasFile && item.id !== 'import';
+            const isDisabled =
+              !hasFile &&
+              item.id !== 'import' &&
+              item.id !== 'merge' &&
+              item.id !== 'generate';
             const isActive = activeSection === item.id;
             return (
               <button

@@ -1,5 +1,5 @@
 import { Check, Copy, Download } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatSignedOffset } from '../utils/srtParser';
 
 interface ExportBarProps {
@@ -22,12 +22,28 @@ export function ExportBar({
   onCopySrt,
 }: ExportBarProps) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleCopy = async () => {
-    const ok = await onCopySrt();
-    if (ok) {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+    try {
+      const ok = await onCopySrt();
+      if (ok) {
+        setCopied(true);
+        if (copyTimerRef.current) {
+          clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
+      }
+    } catch {
+      setCopied(false);
     }
   };
 

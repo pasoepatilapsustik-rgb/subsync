@@ -6,7 +6,48 @@ export type DeleteReason = 'cleaner' | 'manual' | null;
 
 export type FilterTab = 'all' | 'active' | 'deleted' | 'shifted' | 'edited';
 
-export type AppSection = 'import' | 'cleaner' | 'shifter' | 'preview';
+export type AppSection =
+  | 'import'
+  | 'merge'
+  | 'generate'
+  | 'cleaner'
+  | 'shifter'
+  | 'preview';
+
+export type InputMode = 'srt' | 'merge' | 'video';
+
+export type MergeMode = 'sequential' | 'overlay';
+
+export interface MergeFileItem {
+  id: string;
+  filename: string;
+  blocks: SubtitleBlock[];
+  hadBom: boolean;
+  lineEnding: '\r\n' | '\n';
+  /** Start of first block in ms */
+  firstStartMs: number;
+  /** End of last block in ms */
+  lastEndMs: number;
+  /** Manual shift offset in ms (used in manual sequential or overlay mode) */
+  manualOffsetMs: number;
+}
+
+export type SubtitleLanguage =
+  | 'auto'
+  | 'id'
+  | 'en'
+  | 'ja'
+  | 'ko'
+  | 'zh'
+  | 'ms'
+  | 'ar'
+  | 'es';
+
+export interface GeneratedSegment {
+  startMs: number;
+  endMs: number;
+  text: string;
+}
 
 export interface SubtitleBlock {
   /** Unique internal identifier (stable across renumbering/editing) */

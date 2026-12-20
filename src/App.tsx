@@ -1,15 +1,19 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Lock } from 'lucide-react';
 import { CleanerPanel } from './components/CleanerPanel';
 import { ExportBar } from './components/ExportBar';
 import { Header } from './components/Header';
 import { ImportSection } from './components/ImportSection';
+import { MergeSrtPanel } from './components/MergeSrtPanel';
 import { PreviewPanel } from './components/PreviewPanel';
 import { ShifterPanel } from './components/ShifterPanel';
 import { ToastContainer } from './components/ToastContainer';
+import { VideoSubtitlePanel } from './components/VideoSubtitlePanel';
 import type {
   AppSection,
+  GeneratedSegment,
   HistorySnapshot,
+  InputMode,
   MatchMode,
   SubtitleBlock,
   TimeShiftConfig,
@@ -21,6 +25,7 @@ import { DEFAULT_KEYWORDS, applyCleanerRemoval } from './utils/srtCleaner';
 import {
   buildExportFilename,
   downloadSrtFile,
+  formatMsToTimestamp,
   formatSignedOffset,
   parseSrt,
   readFileAsUtf8,
@@ -65,21 +70,38 @@ export default function App() {
   const [appliedShiftMs, setAppliedShiftMs] = useState(0);
 
   // Navigation & notifications
+  const [inputMode, setInputMode] = useState<InputMode>('srt');
   const [activeSection, setActiveSection] = useState<AppSection>('import');
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((timer) => clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
 
   const addToast = useCallback(
     (type: ToastType, title: string, description?: string) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       setToasts((prev) => [...prev.slice(-3), { id, type, title, description }]);
-      setTimeout(() => {
+      const timer = setTimeout(() => {
+        toastTimersRef.current.delete(id);
         setToasts((prev) => prev.filter((item) => item.id !== id));
       }, 4500);
+      toastTimersRef.current.set(id, timer);
     },
     []
   );
 
   const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
@@ -177,12 +199,116 @@ export default function App() {
   }, [handleLoadRawContent]);
 
   const handleNavigate = useCallback((section: AppSection) => {
-    setActiveSection(section);
-    const el = document.getElementById(section);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (section === 'import') {
+      setInputMode('srt');
+    } else if (section === 'merge') {
+      setInputMode('merge');
+    } else if (section === 'generate') {
+      setInputMode('video');
     }
+    setActiveSection(section);
+    requestAnimationFrame(() => {
+      const el = document.getElementById(section);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
   }, []);
+
+  const handleLoadMergedIntoEditor = useCallback(
+    (mergedBlocks: SubtitleBlock[], mergedFilename: string) => {
+      const pristineCopy = mergedBlocks.map((b) => ({
+        ...b,
+        matchedKeywords: [...b.matchedKeywords],
+      }));
+
+      setFilename(mergedFilename);
+      setHadBom(false);
+      setLineEnding('\r\n');
+      setParseWarnings([]);
+      setImportError(null);
+      setOriginalBlocks(pristineCopy);
+      setBlocks(mergedBlocks);
+      setHistory([]);
+      setCleanerApplied(false);
+      setCleanerRemovedCount(0);
+      setAppliedShiftMs(0);
+      setShiftConfig(DEFAULT_SHIFT_CONFIG);
+      setActiveSection('preview');
+
+      addToast(
+        'success',
+        'Subtitle berhasil digabungkan',
+        `${mergedBlocks.length} blok dimuat ke ${mergedFilename}. Anda dapat membersihkan, menggeser waktu, atau langsung mengunduh.`
+      );
+
+      requestAnimationFrame(() => {
+        const el = document.getElementById('preview');
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      });
+    },
+    [addToast]
+  );
+
+  const handleSubtitlesGenerated = useCallback(
+    (segments: GeneratedSegment[], generatedFilename: string) => {
+      const newBlocks: SubtitleBlock[] = segments.map((seg, idx) => {
+        const startTime = formatMsToTimestamp(seg.startMs);
+        const endTime = formatMsToTimestamp(seg.endMs);
+        return {
+          id: `gen-${Date.now()}-${idx + 1}`,
+          rawIndex: idx + 1,
+          rawStartTime: startTime,
+          rawEndTime: endTime,
+          rawStartMs: seg.startMs,
+          rawEndMs: seg.endMs,
+          rawText: seg.text,
+          baseStartMs: seg.startMs,
+          baseEndMs: seg.endMs,
+          text: seg.text,
+          isDeleted: false,
+          deleteReason: null,
+          matchedKeywords: [],
+          isEdited: false,
+        };
+      });
+
+      const pristineCopy = newBlocks.map((b) => ({
+        ...b,
+        matchedKeywords: [...b.matchedKeywords],
+      }));
+
+      setFilename(generatedFilename);
+      setHadBom(false);
+      setLineEnding('\r\n');
+      setParseWarnings([]);
+      setImportError(null);
+      setOriginalBlocks(pristineCopy);
+      setBlocks(newBlocks);
+      setHistory([]);
+      setCleanerApplied(false);
+      setCleanerRemovedCount(0);
+      setAppliedShiftMs(0);
+      setShiftConfig(DEFAULT_SHIFT_CONFIG);
+      setActiveSection('preview');
+
+      addToast(
+        'success',
+        'Subtitle berhasil dibuat dari video',
+        `${newBlocks.length} blok dimuat ke ${generatedFilename}. Anda dapat langsung memutar video untuk mengecek atau mengeditnya.`
+      );
+    },
+    [addToast]
+  );
+
+  const handleVideoError = useCallback(
+    (title: string, description?: string) => {
+      addToast('error', title, description);
+    },
+    [addToast]
+  );
 
   const handleConfirmClean = useCallback(
     (targetsById: Map<string, string[]>) => {
@@ -448,7 +574,11 @@ export default function App() {
         activeCount={activeCount}
         activeSection={activeSection}
         onNavigate={handleNavigate}
-        onPickFile={() => fileInputRef.current?.click()}
+        onPickFile={() => {
+          setInputMode('srt');
+          setActiveSection('import');
+          requestAnimationFrame(() => fileInputRef.current?.click());
+        }}
         onDownload={handleDownload}
       />
 
@@ -460,17 +590,73 @@ export default function App() {
               Subtitle Time Shifter &amp; Cleaner
             </h1>
             <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-slate-400">
-              Bersihkan blok iklan judol dan geser sinkronisasi waktu file subtitle{' '}
-              <span className="font-mono text-slate-300">.srt</span> langsung di
-              browser tanpa upload ke server.
+              Edit, bersihkan iklan judol, dan geser waktu file{' '}
+              <span className="font-mono text-slate-300">.srt</span> secara lokal di
+              browser, atau buat subtitle otomatis dari video yang Anda unggah.
             </p>
           </div>
-          {filename && (
+          {filename && inputMode === 'srt' && (
             <div className="flex items-center gap-2 text-xs text-slate-400 shrink-0">
               <Lock className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
-              <span>Pemrosesan lokal 100%</span>
+              <span>File .srt diproses lokal 100%</span>
             </div>
           )}
+        </div>
+
+        {/* Input mode switcher: Upload SRT vs Merge SRT vs Create from Video */}
+        <div
+          role="tablist"
+          aria-label="Sumber subtitle"
+          className="mb-6 flex w-full items-center gap-1 overflow-x-auto rounded-lg border border-slate-800 bg-[#111827] p-1 sm:inline-flex sm:w-auto"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={inputMode === 'srt'}
+            onClick={() => {
+              setInputMode('srt');
+              setActiveSection('import');
+            }}
+            className={`min-h-[40px] flex-1 cursor-pointer whitespace-nowrap rounded-md px-3.5 py-2 text-xs font-medium transition-colors sm:flex-none sm:px-4 sm:text-sm ${
+              inputMode === 'srt'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Unggah .SRT
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={inputMode === 'merge'}
+            onClick={() => {
+              setInputMode('merge');
+              setActiveSection('merge');
+            }}
+            className={`min-h-[40px] flex-1 cursor-pointer whitespace-nowrap rounded-md px-3.5 py-2 text-xs font-medium transition-colors sm:flex-none sm:px-4 sm:text-sm ${
+              inputMode === 'merge'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Gabungkan .SRT
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={inputMode === 'video'}
+            onClick={() => {
+              setInputMode('video');
+              setActiveSection('generate');
+            }}
+            className={`min-h-[40px] flex-1 cursor-pointer whitespace-nowrap rounded-md px-3.5 py-2 text-xs font-medium transition-colors sm:flex-none sm:px-4 sm:text-sm ${
+              inputMode === 'video'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Buat dari Video
+          </button>
         </div>
 
         {/* Mobile section switcher */}
@@ -482,8 +668,10 @@ export default function App() {
             {(
               [
                 { id: 'import', label: 'Impor' },
-                { id: 'cleaner', label: 'Pembersih' },
-                { id: 'shifter', label: 'Geser Waktu' },
+                { id: 'merge', label: 'Gabung' },
+                { id: 'generate', label: 'Video' },
+                { id: 'cleaner', label: 'Bersih' },
+                { id: 'shifter', label: 'Geser' },
                 { id: 'preview', label: 'Preview' },
               ] as const
             ).map((item) => (
@@ -491,7 +679,7 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => handleNavigate(item.id)}
-                className={`min-h-[38px] flex-1 cursor-pointer whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                className={`min-h-[38px] flex-1 cursor-pointer whitespace-nowrap rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${
                   activeSection === item.id
                     ? 'bg-blue-600 text-white'
                     : 'text-slate-400 hover:text-slate-200'
@@ -504,18 +692,40 @@ export default function App() {
         )}
 
         <div className="space-y-6">
-          <ImportSection
-            filename={filename}
-            blockCount={blocks.length}
-            hadBom={hadBom}
-            lineEnding={lineEnding}
-            warnings={parseWarnings}
-            error={importError}
-            isLoading={isLoadingFile}
-            onFileSelect={handleFileSelect}
-            onLoadSample={handleLoadSample}
-            fileInputRef={fileInputRef}
-          />
+          <div className={inputMode === 'srt' ? 'block' : 'hidden'}>
+            <ImportSection
+              filename={filename}
+              blockCount={blocks.length}
+              hadBom={hadBom}
+              lineEnding={lineEnding}
+              warnings={parseWarnings}
+              error={importError}
+              isLoading={isLoadingFile}
+              onFileSelect={handleFileSelect}
+              onLoadSample={handleLoadSample}
+              fileInputRef={fileInputRef}
+            />
+          </div>
+
+          <div className={inputMode === 'merge' ? 'block' : 'hidden'}>
+            <MergeSrtPanel
+              activeFilename={filename}
+              activeBlocks={blocks}
+              activeShiftMs={appliedShiftMs}
+              onLoadMergedIntoEditor={handleLoadMergedIntoEditor}
+              onNotify={addToast}
+            />
+          </div>
+
+          <div className={inputMode === 'video' ? 'block' : 'hidden'}>
+            <VideoSubtitlePanel
+              blocks={blocks}
+              appliedShiftMs={appliedShiftMs}
+              hasActiveSubtitles={Boolean(filename) && activeCount > 0}
+              onSubtitlesGenerated={handleSubtitlesGenerated}
+              onError={handleVideoError}
+            />
+          </div>
 
           {filename && (
             <>
@@ -573,7 +783,9 @@ export default function App() {
             <span className="font-semibold text-slate-400">SUBSYNC</span> · Subtitle
             Time Shifter &amp; Cleaner
           </p>
-          <p>Seluruh pemrosesan berjalan secara lokal di browser Anda.</p>
+          <p>
+            Edit file .srt berjalan lokal di browser · Audio video hanya diproses untuk transkripsi otomatis.
+          </p>
         </div>
       </footer>
 
