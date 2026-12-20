@@ -1,0 +1,583 @@
+import { useCallback, useMemo, useRef, useState } from 'react';
+import { Lock } from 'lucide-react';
+import { CleanerPanel } from './components/CleanerPanel';
+import { ExportBar } from './components/ExportBar';
+import { Header } from './components/Header';
+import { ImportSection } from './components/ImportSection';
+import { PreviewPanel } from './components/PreviewPanel';
+import { ShifterPanel } from './components/ShifterPanel';
+import { ToastContainer } from './components/ToastContainer';
+import type {
+  AppSection,
+  HistorySnapshot,
+  MatchMode,
+  SubtitleBlock,
+  TimeShiftConfig,
+  ToastMessage,
+  ToastType,
+} from './types/srt';
+import { SAMPLE_SRT_CONTENT, SAMPLE_SRT_FILENAME } from './utils/sampleSrt';
+import { DEFAULT_KEYWORDS, applyCleanerRemoval } from './utils/srtCleaner';
+import {
+  buildExportFilename,
+  downloadSrtFile,
+  formatSignedOffset,
+  parseSrt,
+  readFileAsUtf8,
+  serializeSrt,
+  validateSrtFile,
+} from './utils/srtParser';
+import {
+  DEFAULT_SHIFT_CONFIG,
+  clampShiftToSafeRange,
+  msToShiftConfig,
+  validateShift,
+} from './utils/srtShifter';
+
+const MAX_HISTORY = 25;
+
+export default function App() {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Imported file metadata
+  const [filename, setFilename] = useState<string | null>(null);
+  const [hadBom, setHadBom] = useState(false);
+  const [lineEnding, setLineEnding] = useState<'\r\n' | '\n'>('\r\n');
+  const [parseWarnings, setParseWarnings] = useState<string[]>([]);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [isLoadingFile, setIsLoadingFile] = useState(false);
+
+  // Subtitle working state & pristine backup for Reset
+  const [originalBlocks, setOriginalBlocks] = useState<SubtitleBlock[]>([]);
+  const [blocks, setBlocks] = useState<SubtitleBlock[]>([]);
+  const [history, setHistory] = useState<HistorySnapshot[]>([]);
+
+  // Cleaner state
+  const [keywords, setKeywords] = useState<string[]>(DEFAULT_KEYWORDS);
+  const [matchMode, setMatchMode] = useState<MatchMode>('whole_word');
+  const [cleanerApplied, setCleanerApplied] = useState(false);
+  const [cleanerRemovedCount, setCleanerRemovedCount] = useState(0);
+
+  // Time shifter state
+  const [shiftConfig, setShiftConfig] = useState<TimeShiftConfig>(
+    DEFAULT_SHIFT_CONFIG
+  );
+  const [appliedShiftMs, setAppliedShiftMs] = useState(0);
+
+  // Navigation & notifications
+  const [activeSection, setActiveSection] = useState<AppSection>('import');
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const addToast = useCallback(
+    (type: ToastType, title: string, description?: string) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, type, title, description }]);
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, 4500);
+    },
+    []
+  );
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const pushHistory = useCallback(
+    (label: string) => {
+      const snapshot: HistorySnapshot = {
+        blocks: blocks.map((b) => ({
+          ...b,
+          matchedKeywords: [...b.matchedKeywords],
+        })),
+        appliedShiftMs,
+        cleanerApplied,
+        cleanerRemovedCount,
+        label,
+      };
+      setHistory((prev) => [...prev.slice(-(MAX_HISTORY - 1)), snapshot]);
+    },
+    [blocks, appliedShiftMs, cleanerApplied, cleanerRemovedCount]
+  );
+
+  const handleLoadRawContent = useCallback(
+    (content: string, sourceName: string, isSample = false) => {
+      const result = parseSrt(content);
+      if (!result.success) {
+        setImportError(result.error ?? 'File .srt tidak valid.');
+        addToast('error', 'Gagal mengimpor file', result.error);
+        return;
+      }
+
+      const pristineCopy = result.blocks.map((b) => ({
+        ...b,
+        matchedKeywords: [...b.matchedKeywords],
+      }));
+
+      setFilename(sourceName);
+      setHadBom(result.hadBom);
+      setLineEnding(result.lineEnding);
+      setParseWarnings(result.warnings);
+      setImportError(null);
+      setOriginalBlocks(pristineCopy);
+      setBlocks(result.blocks);
+      setHistory([]);
+      setCleanerApplied(false);
+      setCleanerRemovedCount(0);
+      setAppliedShiftMs(0);
+      setShiftConfig(DEFAULT_SHIFT_CONFIG);
+      setActiveSection('cleaner');
+
+      if (result.warnings.length > 0) {
+        addToast(
+          'warning',
+          `${sourceName} berhasil dimuat dengan catatan`,
+          `${result.blocks.length} blok terbaca, ${result.warnings.length} bagian perlu diperhatikan.`
+        );
+      } else {
+        addToast(
+          'success',
+          isSample ? 'File contoh siap digunakan' : 'File .srt berhasil diimpor',
+          `${result.blocks.length} blok subtitle dimuat${result.hadBom ? ' (BOM dibersihkan)' : ''}.`
+        );
+      }
+    },
+    [addToast]
+  );
+
+  const handleFileSelect = useCallback(
+    async (file: File) => {
+      setImportError(null);
+      const validationError = validateSrtFile(file);
+      if (validationError) {
+        setImportError(validationError);
+        addToast('error', 'File tidak valid', validationError);
+        return;
+      }
+
+      setIsLoadingFile(true);
+      try {
+        const text = await readFileAsUtf8(file);
+        handleLoadRawContent(text, file.name, false);
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Gagal membaca file subtitle.';
+        setImportError(message);
+        addToast('error', 'Gagal membaca file', message);
+      } finally {
+        setIsLoadingFile(false);
+      }
+    },
+    [addToast, handleLoadRawContent]
+  );
+
+  const handleLoadSample = useCallback(() => {
+    setImportError(null);
+    handleLoadRawContent(SAMPLE_SRT_CONTENT, SAMPLE_SRT_FILENAME, true);
+  }, [handleLoadRawContent]);
+
+  const handleNavigate = useCallback((section: AppSection) => {
+    setActiveSection(section);
+    const el = document.getElementById(section);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, []);
+
+  const handleConfirmClean = useCallback(
+    (targetsById: Map<string, string[]>) => {
+      if (targetsById.size === 0) return;
+      pushHistory('Pembersihan iklan');
+
+      const { updatedBlocks, removedCount } = applyCleanerRemoval(
+        blocks,
+        targetsById
+      );
+
+      if (removedCount === 0) return;
+
+      setBlocks(updatedBlocks);
+      setCleanerApplied(true);
+      setCleanerRemovedCount((prev) => prev + removedCount);
+
+      addToast(
+        'success',
+        'Pembersihan selesai',
+        `${removedCount} blok iklan dihapus seluruhnya. Timestamp blok lain tetap utuh.`
+      );
+    },
+    [blocks, pushHistory, addToast]
+  );
+
+  const handleApplyShift = useCallback(
+    (offsetMs: number) => {
+      const validation = validateShift(blocks, offsetMs);
+      if (validation.hasNegativeTimestamp) {
+        const safeOffset = clampShiftToSafeRange(blocks, offsetMs);
+        addToast(
+          'warning',
+          'Pergeseran ditahan untuk mencegah timestamp negatif',
+          `Batas aman memajukan adalah ${formatSignedOffset(safeOffset)}.`
+        );
+        return;
+      }
+
+      if (offsetMs === appliedShiftMs) return;
+
+      pushHistory('Pergeseran waktu');
+      setAppliedShiftMs(offsetMs);
+      setShiftConfig(msToShiftConfig(offsetMs));
+
+      if (offsetMs === 0) {
+        addToast('info', 'Pergeseran dikembalikan ke 00:00:00,000');
+      } else {
+        addToast(
+          'success',
+          'Timestamp berhasil digeser',
+          `Seluruh blok aktif digeser sebesar ${formatSignedOffset(offsetMs)}.`
+        );
+      }
+    },
+    [blocks, appliedShiftMs, pushHistory, addToast]
+  );
+
+  const handleResetShift = useCallback(() => {
+    if (appliedShiftMs !== 0) {
+      pushHistory('Reset pergeseran waktu');
+    }
+    setAppliedShiftMs(0);
+    setShiftConfig(DEFAULT_SHIFT_CONFIG);
+    addToast('info', 'Pergeseran waktu direset ke 0');
+  }, [appliedShiftMs, pushHistory, addToast]);
+
+  const handleDeleteBlock = useCallback(
+    (id: string) => {
+      pushHistory('Hapus blok manual');
+      setBlocks((prev) =>
+        prev.map((block) =>
+          block.id === id
+            ? {
+                ...block,
+                isDeleted: true,
+                deleteReason: 'manual',
+                matchedKeywords: [],
+              }
+            : block
+        )
+      );
+      addToast('info', 'Blok subtitle ditandai dihapus');
+    },
+    [pushHistory, addToast]
+  );
+
+  const handleRestoreBlock = useCallback(
+    (id: string) => {
+      pushHistory('Pulihkan blok');
+      setBlocks((prev) => {
+        const next = prev.map((block) =>
+          block.id === id
+            ? {
+                ...block,
+                isDeleted: false,
+                deleteReason: null,
+                matchedKeywords: [],
+              }
+            : block
+        );
+        const remainingCleanerRemoved = next.filter(
+          (b) => b.isDeleted && b.deleteReason === 'cleaner'
+        ).length;
+        setCleanerRemovedCount(remainingCleanerRemoved);
+        setCleanerApplied(remainingCleanerRemoved > 0);
+        return next;
+      });
+      addToast('success', 'Blok subtitle dipulihkan');
+    },
+    [pushHistory, addToast]
+  );
+
+  const handleEditBlock = useCallback(
+    (
+      id: string,
+      payload: { startMs: number; endMs: number; text: string }
+    ) => {
+      pushHistory('Edit blok subtitle');
+      setBlocks((prev) =>
+        prev.map((block) => {
+          if (block.id !== id) return block;
+          // Store unshifted base timestamp so active global shift stays consistent
+          const nextBaseStartMs = payload.startMs - appliedShiftMs;
+          const nextBaseEndMs = payload.endMs - appliedShiftMs;
+          return {
+            ...block,
+            baseStartMs: Math.max(0, nextBaseStartMs),
+            baseEndMs: Math.max(0, nextBaseEndMs),
+            text: payload.text,
+            isEdited: true,
+          };
+        })
+      );
+      addToast('success', 'Perubahan blok disimpan');
+    },
+    [appliedShiftMs, pushHistory, addToast]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (history.length === 0) return;
+    const previous = history[history.length - 1];
+    setHistory((prev) => prev.slice(0, -1));
+    setBlocks(previous.blocks);
+    setAppliedShiftMs(previous.appliedShiftMs);
+    setShiftConfig(msToShiftConfig(previous.appliedShiftMs));
+    setCleanerApplied(previous.cleanerApplied);
+    setCleanerRemovedCount(previous.cleanerRemovedCount);
+    addToast('info', 'Tindakan terakhir dibatalkan', previous.label);
+  }, [history, addToast]);
+
+  const handleResetAll = useCallback(() => {
+    if (originalBlocks.length === 0) return;
+    pushHistory('Kembalikan data awal');
+    setBlocks(
+      originalBlocks.map((b) => ({
+        ...b,
+        matchedKeywords: [...b.matchedKeywords],
+      }))
+    );
+    setAppliedShiftMs(0);
+    setShiftConfig(DEFAULT_SHIFT_CONFIG);
+    setCleanerApplied(false);
+    setCleanerRemovedCount(0);
+    addToast(
+      'info',
+      'Data dikembalikan ke kondisi awal',
+      'Semua perubahan, penghapusan, dan pergeseran telah direset.'
+    );
+  }, [originalBlocks, pushHistory, addToast]);
+
+  const handleReprocess = useCallback(() => {
+    if (originalBlocks.length === 0) return;
+    pushHistory('Proses ulang');
+    setBlocks(
+      originalBlocks.map((b) => ({
+        ...b,
+        matchedKeywords: [...b.matchedKeywords],
+      }))
+    );
+    setAppliedShiftMs(0);
+    setShiftConfig(DEFAULT_SHIFT_CONFIG);
+    setCleanerApplied(false);
+    setCleanerRemovedCount(0);
+    handleNavigate('cleaner');
+    addToast(
+      'info',
+      'Siap diproses ulang',
+      'Daftar subtitle telah direset. Silakan jalankan pembersih dan penggeser waktu kembali.'
+    );
+  }, [originalBlocks, pushHistory, handleNavigate, addToast]);
+
+  const activeCount = useMemo(
+    () => blocks.filter((b) => !b.isDeleted).length,
+    [blocks]
+  );
+
+  const deletedCount = blocks.length - activeCount;
+
+  const hasManualEdit = useMemo(
+    () => blocks.some((b) => b.isEdited || (b.isDeleted && b.deleteReason === 'manual')),
+    [blocks]
+  );
+
+  const hasAnyChanges =
+    cleanerApplied || appliedShiftMs !== 0 || hasManualEdit || deletedCount > 0;
+
+  const outputFilename = useMemo(
+    () =>
+      buildExportFilename(filename ?? 'subtitle.srt', {
+        hasCleaned: cleanerApplied && deletedCount > 0,
+        hasSynced: appliedShiftMs !== 0,
+        hasManualEdit,
+      }),
+    [filename, cleanerApplied, deletedCount, appliedShiftMs, hasManualEdit]
+  );
+
+  const handleDownload = useCallback(() => {
+    if (!filename || activeCount === 0) {
+      addToast('warning', 'Tidak ada subtitle yang dapat diunduh');
+      return;
+    }
+
+    const srtOutput = serializeSrt(blocks, appliedShiftMs, lineEnding);
+    downloadSrtFile(srtOutput, outputFilename);
+    addToast(
+      'success',
+      'File subtitle berhasil diunduh',
+      `${outputFilename} (${activeCount} blok aktif)`
+    );
+  }, [
+    filename,
+    activeCount,
+    blocks,
+    appliedShiftMs,
+    lineEnding,
+    outputFilename,
+    addToast,
+  ]);
+
+  const handleCopySrt = useCallback(async (): Promise<boolean> => {
+    if (!filename || activeCount === 0) return false;
+    try {
+      const srtOutput = serializeSrt(blocks, appliedShiftMs, lineEnding);
+      await navigator.clipboard.writeText(srtOutput);
+      addToast('success', 'Isi file .srt disalin ke clipboard');
+      return true;
+    } catch {
+      addToast('error', 'Gagal menyalin ke clipboard browser');
+      return false;
+    }
+  }, [filename, activeCount, blocks, appliedShiftMs, lineEnding, addToast]);
+
+  const handleResetKeywords = useCallback(() => {
+    setKeywords(DEFAULT_KEYWORDS);
+    addToast('info', 'Daftar kata kunci dikembalikan ke default');
+  }, [addToast]);
+
+  return (
+    <div className="min-h-screen bg-[#0B1120] text-slate-100">
+      <Header
+        hasFile={Boolean(filename)}
+        activeCount={activeCount}
+        activeSection={activeSection}
+        onNavigate={handleNavigate}
+        onPickFile={() => fileInputRef.current?.click()}
+        onDownload={handleDownload}
+      />
+
+      <main className="mx-auto max-w-6xl px-4 py-8 sm:px-6 sm:py-10 lg:px-8">
+        {/* Intro heading */}
+        <div className="mb-8 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight text-slate-50 sm:text-3xl">
+              Subtitle Time Shifter &amp; Cleaner
+            </h1>
+            <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-slate-400">
+              Bersihkan blok iklan judol dan geser sinkronisasi waktu file subtitle{' '}
+              <span className="font-mono text-slate-300">.srt</span> langsung di
+              browser tanpa upload ke server.
+            </p>
+          </div>
+          {filename && (
+            <div className="flex items-center gap-2 text-xs text-slate-400 shrink-0">
+              <Lock className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
+              <span>Pemrosesan lokal 100%</span>
+            </div>
+          )}
+        </div>
+
+        {/* Mobile section switcher */}
+        {filename && (
+          <nav
+            aria-label="Navigasi bagian"
+            className="mb-6 flex items-center gap-1 overflow-x-auto rounded-lg border border-slate-800 bg-[#111827] p-1 md:hidden"
+          >
+            {(
+              [
+                { id: 'import', label: 'Impor' },
+                { id: 'cleaner', label: 'Pembersih' },
+                { id: 'shifter', label: 'Geser Waktu' },
+                { id: 'preview', label: 'Preview' },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleNavigate(item.id)}
+                className={`min-h-[38px] flex-1 cursor-pointer whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                  activeSection === item.id
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+        )}
+
+        <div className="space-y-6">
+          <ImportSection
+            filename={filename}
+            blockCount={blocks.length}
+            hadBom={hadBom}
+            lineEnding={lineEnding}
+            warnings={parseWarnings}
+            error={importError}
+            isLoading={isLoadingFile}
+            onFileSelect={handleFileSelect}
+            onLoadSample={handleLoadSample}
+            fileInputRef={fileInputRef}
+          />
+
+          {filename && (
+            <>
+              <CleanerPanel
+                blocks={blocks}
+                appliedShiftMs={appliedShiftMs}
+                keywords={keywords}
+                matchMode={matchMode}
+                cleanerRemovedCount={cleanerRemovedCount}
+                onChangeKeywords={setKeywords}
+                onResetKeywords={handleResetKeywords}
+                onChangeMatchMode={setMatchMode}
+                onConfirmClean={handleConfirmClean}
+              />
+
+              <ShifterPanel
+                blocks={blocks}
+                shiftConfig={shiftConfig}
+                appliedShiftMs={appliedShiftMs}
+                onChangeConfig={setShiftConfig}
+                onApplyShift={handleApplyShift}
+                onResetShift={handleResetShift}
+              />
+
+              <PreviewPanel
+                blocks={blocks}
+                appliedShiftMs={appliedShiftMs}
+                canUndo={history.length > 0}
+                hasAnyChanges={hasAnyChanges}
+                onUndo={handleUndo}
+                onResetAll={handleResetAll}
+                onReprocess={handleReprocess}
+                onDeleteBlock={handleDeleteBlock}
+                onRestoreBlock={handleRestoreBlock}
+                onEditBlock={handleEditBlock}
+              />
+
+              <ExportBar
+                outputFilename={outputFilename}
+                activeCount={activeCount}
+                deletedCount={deletedCount}
+                appliedShiftMs={appliedShiftMs}
+                lineEnding={lineEnding}
+                onDownload={handleDownload}
+                onCopySrt={handleCopySrt}
+              />
+            </>
+          )}
+        </div>
+      </main>
+
+      <footer className="mt-12 border-t border-slate-800/80 py-6">
+        <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-2 px-4 text-xs text-slate-500 sm:flex-row sm:px-6 lg:px-8">
+          <p>
+            <span className="font-semibold text-slate-400">SUBSYNC</span> · Subtitle
+            Time Shifter &amp; Cleaner
+          </p>
+          <p>Seluruh pemrosesan berjalan secara lokal di browser Anda.</p>
+        </div>
+      </footer>
+
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}
